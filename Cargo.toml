@@ -1,7 +1,8 @@
 [package]
 name = "spnagent"
-version = "0.96.17"
+version = "0.96.18"
 edition = "2024"
+license = "Apache-2.0"
 
 [lib]
 name = "ep_lib"

@@ -14,11 +14,12 @@
 //! RUST_LOG=info cargo run --bin provider
 //! ```
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
 use ep_lib::core;
 
 #[derive(Parser)]
+#[command(subcommand_negates_reqs = true)]
 struct Args {
     #[arg(long, env = "SPN_HUB_HOSTNAME")]
     spn_hub_hostname: String,
@@ -32,11 +33,27 @@ struct Args {
     spn_agent_client_cert_key: String,
     #[arg(long, env = "FORWARD_ADDRESS")]
     forward_address: String,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Print third-party licensing information and exit
+    License,
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args = Args::parse();
+    let matches = Args::command().get_matches();
+
+    // `license`: show the third-party notices bundled into the binary and exit.
+    if matches.subcommand_name() == Some("license") {
+        print!("{}", include_str!("../../THIRD_PARTY_LICENSES.txt"));
+        return Ok(());
+    }
+
+    let args = Args::from_arg_matches(&matches)?;
 
     core::run_client_provider(
         &args.spn_hub_hostname,
