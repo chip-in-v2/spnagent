@@ -16,6 +16,7 @@ jobs:
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     outputs:
+      publish: ${{ steps.metadata.outputs.publish }}
       version: ${{ steps.metadata.outputs.version }}
       tag: ${{ steps.metadata.outputs.tag }}
     steps:
@@ -30,14 +31,19 @@ jobs:
           set -euo pipefail
           VERSION="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$ ]]; then
-            echo "Pull request releases require Cargo.toml version MAJOR.MINOR.PATCH-rc.N" >&2
-            exit 1
+            echo "Cargo.toml version is not an RC; no pull request release will be created."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          echo "publish=true" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
 
   quality:
     needs: release-metadata
+    if: needs.release-metadata.outputs.publish == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout pull request head
@@ -62,6 +68,7 @@ jobs:
   macos:
     name: macOS RC ${{ matrix.target }}
     needs: release-metadata
+    if: needs.release-metadata.outputs.publish == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -124,6 +131,7 @@ jobs:
       - release-metadata
       - quality
       - macos
+    if: needs.release-metadata.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
