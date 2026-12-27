@@ -25,7 +25,7 @@ jobs:
       tag: ${{ steps.metadata.outputs.tag }}
     steps:
       - name: Checkout pull request head
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha }}
 
@@ -51,7 +51,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout pull request head
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha }}
 
@@ -84,7 +84,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout pull request head
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha }}
 
@@ -124,7 +124,7 @@ jobs:
           tar -C package -czf "macos-assets/spnagent-$TAG-$TARGET.tar.gz" .
 
       - name: Upload macOS RC artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: macos-rc-${{ matrix.target }}
           path: macos-assets/*.tar.gz
@@ -141,7 +141,7 @@ jobs:
       contents: write
     steps:
       - name: Download macOS RC assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v5
         with:
           pattern: macos-rc-*
           path: release
