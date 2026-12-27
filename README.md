@@ -199,6 +199,15 @@ SHA-256. The macOS formula must consume a versioned release, not the rolling
 `latest` release. `spnagentctl --version` reports the crate version and must
 match the release tag without its `v` prefix.
 
+Versions are managed by `[package].version` in `Cargo.toml`. The first stable
+release version is `1.0.1`; pull requests use the next patch prerelease in
+SemVer form, for example `1.0.1-rc.0`. For a pull request from this repository,
+the `Release Pull Request Candidate` workflow validates that form and publishes
+`v1.0.1-rc.0` as a GitHub prerelease with architecture archives and
+`checksums.txt`. Increment the final `rc.N` component and push again to replace
+the matching RC tag/assets. After merge, remove the `-rc.N` suffix to prepare
+the `v1.0.1` stable release.
+
 After an upgrade, rerun `provider restart` or `consumer restart` for each
 registered endpoint if `launchctl` did not restart it during the formula
 upgrade. `restart` rebuilds and reloads the plist so it points to the current
