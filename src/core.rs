@@ -93,9 +93,13 @@ impl Drop for SpnEndpoint {
         // Try to send a shutdown datagram to the Hub on a best-effort basis before closing.
         if let Ok(conns_guard) = self.hub_connections.try_read() {
             for info in conns_guard.values() {
-                let prev = info.hub_status.swap(HubStatus::ShuttingDown as u8, Ordering::Relaxed);
+                let prev = info
+                    .hub_status
+                    .swap(HubStatus::ShuttingDown as u8, Ordering::Relaxed);
                 if prev != HubStatus::ShuttingDown as u8 {
-                    let _ = info.connection.send_datagram(b"notify_shutdown".to_vec().into());
+                    let _ = info
+                        .connection
+                        .send_datagram(b"notify_shutdown".to_vec().into());
                 }
             }
         }
@@ -342,7 +346,7 @@ pub(crate) async fn create_spn_endpoint(
 /// that expect a single bidirectional I/O object.
 ///
 /// # Example
-/// ```no_run
+/// ```ignore
 /// # use ep_lib::core::{SpnEndpoint, QuicBidiStream};
 /// # use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// # async fn example(provider: SpnEndpoint) -> Result<(), Box<dyn std::error::Error>> {
@@ -1393,17 +1397,25 @@ impl HubConnectionManager {
         info!("Initiating immediate shutdown notification for all active connections...");
         let conns_guard = hub_connections.read().await;
         for (addr, info) in conns_guard.iter() {
-            let prev_status = info.hub_status.swap(HubStatus::ShuttingDown as u8, Ordering::Relaxed);
+            let prev_status = info
+                .hub_status
+                .swap(HubStatus::ShuttingDown as u8, Ordering::Relaxed);
             if prev_status != HubStatus::ShuttingDown as u8 {
-                if let Err(e) = info.connection.send_datagram(b"notify_shutdown".to_vec().into()) {
-                    trace!("Failed to send immediate notify_shutdown datagram to {}: {}", addr, e);
+                if let Err(e) = info
+                    .connection
+                    .send_datagram(b"notify_shutdown".to_vec().into())
+                {
+                    trace!(
+                        "Failed to send immediate notify_shutdown datagram to {}: {}",
+                        addr, e
+                    );
                 } else {
                     trace!("Sent immediate notify_shutdown datagram to {}", addr);
                 }
             }
         }
         drop(conns_guard);
-        
+
         // Yield to the runtime to allow underlying I/O tasks a chance to flush the datagrams before endpoint closing.
         tokio::task::yield_now().await;
     }

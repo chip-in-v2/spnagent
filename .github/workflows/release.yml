@@ -4,10 +4,36 @@ on:
   push:
     branches:
       - main
+    tags:
+      - "v*"
+  pull_request:
   workflow_dispatch:
 
+env:
+  RUST_VERSION: "1.91.0"
+
 jobs:
-  release:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.91.0
+        with:
+          components: rustfmt,clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked --all-features
+
+  linux:
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -18,7 +44,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.91.0
         with:
           targets: x86_64-unknown-linux-musl
 
@@ -27,22 +53,21 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y musl-tools
 
-      - name: Build binaries
-        run: cargo build --target x86_64-unknown-linux-musl --release
+      - name: Build Linux binaries
+        run: cargo build --locked --target x86_64-unknown-linux-musl --release
 
-      - name: Strip binary
+      - name: Strip Linux agent binaries
         run: |
           strip target/x86_64-unknown-linux-musl/release/consumer
           strip target/x86_64-unknown-linux-musl/release/provider
 
-      - name: Prepare assets
+      - name: Prepare Linux assets
         run: |
           mkdir -p release-assets
           cp target/x86_64-unknown-linux-musl/release/consumer release-assets/multi-consumer
           cp target/x86_64-unknown-linux-musl/release/consumer release-assets/consumer
           cp target/x86_64-unknown-linux-musl/release/provider release-assets/provider
 
-          # Create config-reloader.sh
           cat <<'EOF' > release-assets/config-reloader.sh
           #!/bin/bash
           WATCH_DIR="/etc/supervisor/conf.d"
@@ -61,8 +86,7 @@ jobs:
           done
           EOF
 
-          # Create supervisord.conf
-          cat <<EOF > release-assets/supervisord.conf
+          cat <<'EOF' > release-assets/supervisord.conf
           [supervisord]
           nodaemon=true
           user=root
@@ -92,15 +116,13 @@ jobs:
           files = /etc/supervisor/conf.d/*.conf
           EOF
 
-          # Dockerfile for original single consumer (scratch)
-          cat <<EOF > release-assets/Dockerfile.consumer
+          cat <<'EOF' > release-assets/Dockerfile.consumer
           FROM scratch
           COPY consumer /consumer
           ENTRYPOINT ["/consumer"]
           EOF
 
-          # Dockerfile for new multi-consumer (alpine + supervisor)
-          cat <<EOF > release-assets/Dockerfile.multi-consumer
+          cat <<'EOF' > release-assets/Dockerfile.multi-consumer
           FROM alpine:latest
           RUN apk add --no-cache tini supervisor inotify-tools bash
           COPY --chmod=755 consumer /opt/consumer
@@ -111,19 +133,19 @@ jobs:
           CMD ["/usr/bin/supervisord", "-c", "/etc/supervisord.conf"]
           EOF
 
-          # Dockerfile for provider (scratch)
-          cat <<EOF > release-assets/Dockerfile.provider
+          cat <<'EOF' > release-assets/Dockerfile.provider
           FROM scratch
           COPY provider /provider
           ENTRYPOINT ["/provider"]
           EOF
 
-      - name: Create or Update Release
+      - name: Create or update rolling Linux release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
           name: Latest Release
-          body: "Automatically built from the latest commit on main branch."
+          body: Automatically built from the latest commit on the main branch.
           files: |
             release-assets/multi-consumer
             release-assets/consumer
@@ -132,56 +154,148 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Log in to GitHub Container Registry
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract Docker metadata (multi-consumer)
-        id: meta-multi-consumer
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository }}/multi-consumer
-          tags: |
-            type=raw,value=latest
-
-      - name: Build and push Docker image (multi-consumer)
+      - name: Build and push multi-consumer image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: docker/build-push-action@v5
         with:
           context: release-assets
           file: release-assets/Dockerfile.multi-consumer
           push: true
-          tags: ${{ steps.meta-multi-consumer.outputs.tags }}
+          tags: ghcr.io/${{ github.repository }}/multi-consumer:latest
 
-      - name: Extract Docker metadata (consumer)
-        id: meta-consumer
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository }}/consumer
-          tags: |
-            type=raw,value=latest
-
-      - name: Build and push Docker image (consumer)
+      - name: Build and push consumer image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: docker/build-push-action@v5
         with:
           context: release-assets
           file: release-assets/Dockerfile.consumer
           push: true
-          tags: ${{ steps.meta-consumer.outputs.tags }}
+          tags: ghcr.io/${{ github.repository }}/consumer:latest
 
-      - name: Extract Docker metadata (provider)
-        id: meta-provider
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository }}/provider
-          tags: |
-            type=raw,value=latest
-
-      - name: Build and push Docker image (provider)
+      - name: Build and push provider image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: docker/build-push-action@v5
         with:
           context: release-assets
           file: release-assets/Dockerfile.provider
           push: true
-          tags: ${{ steps.meta-provider.outputs.tags }}
+          tags: ghcr.io/${{ github.repository }}/provider:latest
+
+  macos:
+    name: macOS ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.91.0
+        with:
+          targets: ${{ matrix.target }}
+          components: rustfmt,clippy
+
+      - name: Verify formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --locked --target ${{ matrix.target }} --all-targets --all-features -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked --all-features
+
+      - name: Build macOS binaries
+        run: |
+          cargo build --locked --release --target ${{ matrix.target }} \
+            --bin spnagent-provider \
+            --bin spnagent-consumer \
+            --bin spnagentctl
+
+      - name: Verify CLI and architecture
+        run: |
+          BIN_DIR="target/${{ matrix.target }}/release"
+          lipo -info "$BIN_DIR/spnagent-provider"
+          lipo -info "$BIN_DIR/spnagent-consumer"
+          lipo -info "$BIN_DIR/spnagentctl"
+          "$BIN_DIR/spnagentctl" --version
+          "$BIN_DIR/spnagentctl" --help
+
+      - name: Package macOS release asset
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "macOS releases require a vMAJOR.MINOR.PATCH tag" >&2
+            exit 1
+          fi
+          VERSION="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+          test "$TAG" = "v$VERSION"
+          mkdir -p package macos-assets
+          cp "target/$TARGET/release/spnagent-consumer" package/
+          cp "target/$TARGET/release/spnagent-provider" package/
+          cp "target/$TARGET/release/spnagentctl" package/
+          chmod 755 package/*
+          tar -C package -czf "macos-assets/spnagent-$TAG-$TARGET.tar.gz" .
+
+      - name: Upload macOS artifact
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.target }}
+          path: macos-assets/*.tar.gz
+          if-no-files-found: error
+
+  publish-macos:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - quality
+      - linux
+      - macos
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download macOS assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: macos-*
+          path: release
+          merge-multiple: true
+
+      - name: Create checksums
+        run: |
+          cd release
+          sha256sum spnagent-*.tar.gz | sort > checksums.txt
+          cat checksums.txt
+
+      - name: Publish versioned macOS release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          prerelease: false
+          make_latest: false
+          files: |
+            release/spnagent-*.tar.gz
+            release/checksums.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

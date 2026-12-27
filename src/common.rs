@@ -69,14 +69,16 @@ pub fn load_certs_and_key(
             )
         })?
         .map(|cert_result| {
-            let cert = cert_result.map_err(|e| {
-                format!("Failed to parse certificate in '{}': {}", my_cert_path, e)
-            })?;
+            let cert = cert_result
+                .map_err(|e| format!("Failed to parse certificate in '{}': {}", my_cert_path, e))?;
 
             if let Ok((_, parsed_cert)) = parse_x509_certificate(cert.as_ref()) {
                 info!("  - Client Cert: {}", parsed_cert.subject());
                 let validity = parsed_cert.validity();
-                info!("    Validity: {} to {}", validity.not_before, validity.not_after);
+                info!(
+                    "    Validity: {} to {}",
+                    validity.not_before, validity.not_after
+                );
             }
 
             Ok(cert)
