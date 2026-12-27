@@ -35,26 +35,28 @@ rerun.
 
 ### Client certificate issuance
 
-Obtain the one-time token, Step CA URL, provisioner name, and Hub CA from the
-SPN Manager. Do not put the token in a committed file, shell script, plist, or
-SPN Agent configuration. A command such as the following can issue the client
-credentials after the Manager-specific `CA_URL` and `PROVISIONER` values have
-been supplied:
+Obtain the one-time token, Step CA URL, root CA fingerprint, and provisioner
+name from the SPN Manager. Bootstrap Step's per-user CA context once before
+issuing credentials. Do not put the token in a committed file, shell script,
+plist, or SPN Agent configuration.
 
 ```bash
+step ca bootstrap \
+  --ca-url "${CA_URL}" \
+  --fingerprint "${ROOT_CA_FINGERPRINT}"
+
+STEP_PATH="${STEPPATH:-$HOME/.step}"
 CERT_ROOT="$HOME/Library/LaunchAgents/spnagent/certs"
 PROVIDER_CERT_DIR="$CERT_ROOT/providers/${PROVIDER_ID}"
 CONSUMER_CERT_DIR="$CERT_ROOT/consumers/${CONSUMER_ID}"
 install -d -m 700 "$PROVIDER_CERT_DIR" "$CONSUMER_CERT_DIR"
-install -m 600 "${HUB_CA_PATH}" "$CERT_ROOT/hub-ca.crt"
+install -m 600 "$STEP_PATH/certs/root_ca.crt" "$CERT_ROOT/hub-ca.crt"
 
 read -r -s -p "Provider one-time token: " ONE_TIME_TOKEN; echo
 step ca certificate \
   "${PROVIDER_ID}" \
   "$PROVIDER_CERT_DIR/client.crt" \
   "$PROVIDER_CERT_DIR/client.key" \
-  --ca-url "${CA_URL}" \
-  --root "${HUB_CA_PATH}" \
   --provisioner "${PROVISIONER}" \
   --token "${ONE_TIME_TOKEN}"
 unset ONE_TIME_TOKEN
@@ -64,8 +66,6 @@ step ca certificate \
   "${CONSUMER_ID}" \
   "$CONSUMER_CERT_DIR/client.crt" \
   "$CONSUMER_CERT_DIR/client.key" \
-  --ca-url "${CA_URL}" \
-  --root "${HUB_CA_PATH}" \
   --provisioner "${PROVISIONER}" \
   --token "${ONE_TIME_TOKEN}"
 unset ONE_TIME_TOKEN
