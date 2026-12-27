@@ -1,0 +1,161 @@
+name: Release Pull Request Candidate
+
+on:
+  pull_request:
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - ready_for_review
+
+env:
+  RUST_VERSION: "1.91.0"
+
+jobs:
+  release-metadata:
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.metadata.outputs.version }}
+      tag: ${{ steps.metadata.outputs.tag }}
+    steps:
+      - name: Checkout pull request head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Validate release candidate version
+        id: metadata
+        run: |
+          set -euo pipefail
+          VERSION="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$ ]]; then
+            echo "Pull request releases require Cargo.toml version MAJOR.MINOR.PATCH-rc.N" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+
+  quality:
+    needs: release-metadata
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout pull request head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.91.0
+        with:
+          components: rustfmt,clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked --all-features
+
+  macos:
+    name: macOS RC ${{ matrix.target }}
+    needs: release-metadata
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout pull request head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.91.0
+        with:
+          targets: ${{ matrix.target }}
+          components: rustfmt,clippy
+
+      - name: Build macOS release candidates
+        run: |
+          cargo build --locked --release --target ${{ matrix.target }} \
+            --bin spnagent-provider \
+            --bin spnagent-consumer \
+            --bin spnagentctl
+
+      - name: Verify RC CLI and architecture
+        run: |
+          BIN_DIR="target/${{ matrix.target }}/release"
+          test "$("$BIN_DIR/spnagentctl" --version)" = "spnagentctl ${{ needs.release-metadata.outputs.version }}"
+          "$BIN_DIR/spnagentctl" --help
+          lipo -info "$BIN_DIR/spnagent-provider"
+          lipo -info "$BIN_DIR/spnagent-consumer"
+          lipo -info "$BIN_DIR/spnagentctl"
+
+      - name: Package macOS release candidate
+        env:
+          TARGET: ${{ matrix.target }}
+          TAG: ${{ needs.release-metadata.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p package macos-assets
+          cp "target/$TARGET/release/spnagent-consumer" package/
+          cp "target/$TARGET/release/spnagent-provider" package/
+          cp "target/$TARGET/release/spnagentctl" package/
+          chmod 755 package/*
+          tar -C package -czf "macos-assets/spnagent-$TAG-$TARGET.tar.gz" .
+
+      - name: Upload macOS RC artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-rc-${{ matrix.target }}
+          path: macos-assets/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs:
+      - release-metadata
+      - quality
+      - macos
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download macOS RC assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: macos-rc-*
+          path: release
+          merge-multiple: true
+
+      - name: Create checksums
+        run: |
+          cd release
+          sha256sum spnagent-*.tar.gz | sort > checksums.txt
+          cat checksums.txt
+
+      - name: Publish prerelease
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.release-metadata.outputs.tag }}
+          target_commitish: ${{ github.event.pull_request.head.sha }}
+          name: ${{ needs.release-metadata.outputs.tag }}
+          prerelease: true
+          make_latest: false
+          overwrite_files: true
+          body: |
+            Release candidate for #${{ github.event.pull_request.number }}.
+
+            Source commit: ${{ github.event.pull_request.head.sha }}
+          files: |
+            release/spnagent-*.tar.gz
+            release/checksums.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
