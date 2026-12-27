@@ -30,8 +30,8 @@ spnagentctl consumer add ${CONSUMER_ID} 15901
 repository has no public Manager API contract. The initial Hub hostname is the
 hostname passed to `set-up`. If Manager and Hub use different hostnames, update
 the `hub_hostname` field in the configuration file before running `add`.
-Existing Hub and certificate settings are otherwise preserved when `set-up`
-is rerun.
+Existing Hub and trust settings are otherwise preserved when `set-up` is
+rerun.
 
 ### Client certificate issuance
 
@@ -42,21 +42,36 @@ credentials after the Manager-specific `CA_URL` and `PROVISIONER` values have
 been supplied:
 
 ```bash
-CERT_DIR="$HOME/Library/LaunchAgents/spnagent/certs"
-chmod 700 "$CERT_DIR"
-read -r -s -p "One-time token: " ONE_TIME_TOKEN; echo
+CERT_ROOT="$HOME/Library/LaunchAgents/spnagent/certs"
+PROVIDER_CERT_DIR="$CERT_ROOT/providers/${PROVIDER_ID}"
+CONSUMER_CERT_DIR="$CERT_ROOT/consumers/${CONSUMER_ID}"
+install -d -m 700 "$PROVIDER_CERT_DIR" "$CONSUMER_CERT_DIR"
+install -m 600 "${HUB_CA_PATH}" "$CERT_ROOT/hub-ca.crt"
+
+read -r -s -p "Provider one-time token: " ONE_TIME_TOKEN; echo
 step ca certificate \
   "${PROVIDER_ID}" \
-  "$CERT_DIR/client.crt" \
-  "$CERT_DIR/client.key" \
+  "$PROVIDER_CERT_DIR/client.crt" \
+  "$PROVIDER_CERT_DIR/client.key" \
   --ca-url "${CA_URL}" \
   --root "${HUB_CA_PATH}" \
   --provisioner "${PROVISIONER}" \
   --token "${ONE_TIME_TOKEN}"
 unset ONE_TIME_TOKEN
-chmod 600 "$CERT_DIR/client.key"
-cp "${HUB_CA_PATH}" "$CERT_DIR/hub-ca.crt"
-chmod 600 "$CERT_DIR/hub-ca.crt" "$CERT_DIR/client.crt"
+
+read -r -s -p "Consumer one-time token: " ONE_TIME_TOKEN; echo
+step ca certificate \
+  "${CONSUMER_ID}" \
+  "$CONSUMER_CERT_DIR/client.crt" \
+  "$CONSUMER_CERT_DIR/client.key" \
+  --ca-url "${CA_URL}" \
+  --root "${HUB_CA_PATH}" \
+  --provisioner "${PROVISIONER}" \
+  --token "${ONE_TIME_TOKEN}"
+unset ONE_TIME_TOKEN
+chmod 600 \
+  "$PROVIDER_CERT_DIR/client.crt" "$PROVIDER_CERT_DIR/client.key" \
+  "$CONSUMER_CERT_DIR/client.crt" "$CONSUMER_CERT_DIR/client.key"
 ```
 
 Use the Manager-issued subject/identity for the provider or consumer. Keep the
@@ -86,10 +101,14 @@ output locations without writing files or invoking `launchctl`. Endpoint IDs sta
 letters, digits, dots, underscores, and hyphens; `..` is rejected. Hostnames
 must not include a URL scheme, path, or port.
 
-`add` is idempotent: it replaces the definition at the same ID. `remove`
-unloads and deletes only the selected endpoint. `uninstall` removes only
-SPN Agent LaunchAgents and preserves configuration and certificates by
-default. To remove the managed user data explicitly:
+Each role/ID has its own configuration, certificate directory, plist, and log
+files, so multiple providers and consumers can run concurrently. `add` is
+idempotent: it replaces the definition at the same ID. IDs are case-sensitive;
+adding an ID that differs from an existing ID only by case is rejected to avoid
+collisions on macOS filesystems. `remove` unloads and deletes only the selected
+endpoint definition and plist; its certificates are retained. `uninstall`
+removes only SPN Agent LaunchAgents and preserves all configuration and
+certificates by default. To remove the managed user data explicitly:
 
 ```bash
 spnagentctl uninstall --remove-data
@@ -109,8 +128,11 @@ The managed paths are:
 ~/Library/Application Support/spnagent/providers/
 ~/Library/Application Support/spnagent/consumers/
 ~/Library/Application Support/spnagent/logs/
-~/Library/LaunchAgents/spnagent/certs/client.crt
-~/Library/LaunchAgents/spnagent/certs/client.key
+~/Library/LaunchAgents/spnagent/certs/hub-ca.crt
+~/Library/LaunchAgents/spnagent/certs/providers/<PROVIDER_ID>/client.crt
+~/Library/LaunchAgents/spnagent/certs/providers/<PROVIDER_ID>/client.key
+~/Library/LaunchAgents/spnagent/certs/consumers/<CONSUMER_ID>/client.crt
+~/Library/LaunchAgents/spnagent/certs/consumers/<CONSUMER_ID>/client.key
 ~/Library/LaunchAgents/chip-in-v2.spnagent.provider.<PROVIDER_ID>.plist
 ~/Library/LaunchAgents/chip-in-v2.spnagent.consumer.<CONSUMER_ID>.plist
 ```
@@ -128,15 +150,15 @@ The global `config.json` schema is:
   "manager_hostname": "spn-manager.example",
   "hub_hostname": "spnhub.example",
   "hub_port": 4433,
-  "trust_certificate": "/Users/example/Library/LaunchAgents/spnagent/certs/hub-ca.crt",
-  "client_certificate": "/Users/example/Library/LaunchAgents/spnagent/certs/client.crt",
-  "client_key": "/Users/example/Library/LaunchAgents/spnagent/certs/client.key"
+  "trust_certificate": "/Users/example/Library/LaunchAgents/spnagent/certs/hub-ca.crt"
 }
 ```
 
-Provider and consumer JSON files add the `id`, `role`, and `local_address`
-fields. The `role` is `provider` or `consumer`, and the local address is always
-bound/forwarded through `127.0.0.1` at the port given to `add`.
+Provider and consumer JSON files include the `id`, `role`, `local_address`,
+`client_certificate`, and `client_key` fields. The client certificate and key
+are always derived from the role-specific ID directory. The `role` is
+`provider` or `consumer`, and the local address is always bound/forwarded
+through `127.0.0.1` at the port given to `add`.
 
 The generated plist contains only safe values and certificate **paths**. It
 does not contain private-key contents or one-time tokens. The environment
@@ -179,7 +201,8 @@ match the release tag without its `v` prefix.
 
 After an upgrade, rerun `provider restart` or `consumer restart` for each
 registered endpoint if `launchctl` did not restart it during the formula
-upgrade.
+upgrade. `restart` rebuilds and reloads the plist so it points to the current
+Homebrew binary rather than retaining an old Cellar path.
 
 ## Linux and containers
 

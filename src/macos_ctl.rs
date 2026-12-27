@@ -40,8 +40,6 @@ pub struct GlobalConfig {
     pub hub_hostname: String,
     pub hub_port: u16,
     pub trust_certificate: PathBuf,
-    pub client_certificate: PathBuf,
-    pub client_key: PathBuf,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -95,6 +93,18 @@ impl Paths {
             Role::Consumer => &self.consumers,
         };
         directory.join(format!("{id}.json"))
+    }
+
+    pub fn endpoint_certs(&self, role: Role, id: &str) -> PathBuf {
+        self.certs.join(role.plural()).join(id)
+    }
+
+    pub fn endpoint_certificate(&self, role: Role, id: &str) -> PathBuf {
+        self.endpoint_certs(role, id).join("client.crt")
+    }
+
+    pub fn endpoint_key(&self, role: Role, id: &str) -> PathBuf {
+        self.endpoint_certs(role, id).join("client.key")
     }
 
     pub fn plist(&self, role: Role, id: &str) -> PathBuf {
@@ -160,8 +170,6 @@ impl Controller {
                 hub_hostname: manager_hostname.clone(),
                 hub_port: DEFAULT_HUB_PORT,
                 trust_certificate: self.paths.certs.join("hub-ca.crt"),
-                client_certificate: self.paths.certs.join("client.crt"),
-                client_key: self.paths.certs.join("client.key"),
             }
         };
         config.manager_hostname = manager_hostname.clone();
@@ -170,10 +178,7 @@ impl Controller {
         }
         validate_hostname(&config.hub_hostname)?;
         validate_file_path(&config.trust_certificate, "Hub CA")?;
-        validate_file_path(&config.client_certificate, "client certificate")?;
-        validate_file_path(&config.client_key, "private key")?;
         write_json_secure(&self.paths.config, &config)?;
-        validate_existing_key(&config.client_key)?;
         Ok(self.paths.config.clone())
     }
 
@@ -182,6 +187,11 @@ impl Controller {
         validate_id(id)?;
         if port == 0 {
             return Err("port must be between 1 and 65535".into());
+        }
+        self.ensure_unique_endpoint_id(role, id)?;
+        if !self.dry_run {
+            self.ensure_directories()?;
+            ensure_secure_dir(&self.paths.endpoint_certs(role, id))?;
         }
         let global = self.load_global_for_action()?;
         let endpoint = EndpointConfig {
@@ -192,8 +202,8 @@ impl Controller {
             hub_port: global.hub_port,
             local_address: format!("127.0.0.1:{port}"),
             trust_certificate: global.trust_certificate,
-            client_certificate: global.client_certificate,
-            client_key: global.client_key,
+            client_certificate: self.paths.endpoint_certificate(role, id),
+            client_key: self.paths.endpoint_key(role, id),
         };
         validate_existing_key(&endpoint.client_key)?;
         if !self.dry_run {
@@ -209,16 +219,14 @@ impl Controller {
         if self.dry_run {
             return Ok(plist_path);
         }
-        self.ensure_directories()?;
-        write_json_secure(&config_path, &endpoint)?;
-        write_plist_secure(&plist_path, &plist)?;
-        self.replace_launch_agent(role, id, &plist_path)?;
+        self.register_endpoint(role, id, &config_path, &plist_path, &endpoint, &plist)?;
         Ok(plist_path)
     }
 
     pub fn remove(&self, role: Role, id: &str) -> Result<(), String> {
         validate_paths(&self.paths)?;
         validate_id(id)?;
+        self.ensure_exact_endpoint_id(role, id)?;
         let plist_path = self.paths.plist(role, id);
         let config_path = self.paths.endpoint_config(role, id);
         if self.dry_run {
@@ -236,13 +244,26 @@ impl Controller {
     pub fn restart(&self, role: Role, id: &str) -> Result<(), String> {
         validate_paths(&self.paths)?;
         validate_id(id)?;
+        self.ensure_exact_endpoint_id(role, id)?;
         let plist_path = self.paths.plist(role, id);
         if !self.dry_run && !plist_path.exists() {
             return Err(format!("{role:?} {id} is not registered"));
         }
         if !self.dry_run {
-            let service = service_name(role, id);
-            self.run_launchctl(&["kickstart", "-k", &service])?;
+            let endpoint: EndpointConfig = read_json(&self.paths.endpoint_config(role, id))?;
+            if endpoint.role != role || endpoint.id != id {
+                return Err(format!("endpoint definition does not match {role:?} {id}"));
+            }
+            let binary = self.installed_binary(role)?;
+            let plist = build_plist(role, &endpoint, &binary, &self.paths)?;
+            self.register_endpoint(
+                role,
+                id,
+                &self.paths.endpoint_config(role, id),
+                &plist_path,
+                &endpoint,
+                &plist,
+            )?;
         }
         Ok(())
     }
@@ -250,6 +271,7 @@ impl Controller {
     pub fn status(&self, role: Role, id: &str) -> Result<String, String> {
         validate_paths(&self.paths)?;
         validate_id(id)?;
+        self.ensure_exact_endpoint_id(role, id)?;
         let plist_path = self.paths.plist(role, id);
         if self.dry_run {
             return Ok(format!("Would inspect {}", service_name(role, id)));
@@ -293,7 +315,9 @@ impl Controller {
                     continue;
                 };
                 validate_id(id)?;
-                self.remove(role, id)?;
+                let plist_path = entry.path();
+                self.bootout_if_loaded(role, id, &plist_path)?;
+                remove_file(&plist_path)?;
             }
         }
         if remove_data {
@@ -312,6 +336,12 @@ impl Controller {
             &self.paths.certs,
         ] {
             ensure_secure_dir(path)?;
+        }
+        for path in [
+            self.paths.certs.join(Role::Provider.plural()),
+            self.paths.certs.join(Role::Consumer.plural()),
+        ] {
+            ensure_secure_dir(&path)?;
         }
         Ok(())
     }
@@ -351,20 +381,98 @@ impl Controller {
         let config: GlobalConfig = read_json(&self.paths.config)?;
         validate_hostname(&config.hub_hostname)?;
         validate_file_path(&config.trust_certificate, "Hub CA")?;
-        validate_file_path(&config.client_certificate, "client certificate")?;
-        validate_file_path(&config.client_key, "private key")?;
         Ok(config)
     }
 
-    fn replace_launch_agent(&self, role: Role, id: &str, plist_path: &Path) -> Result<(), String> {
+    fn register_endpoint(
+        &self,
+        role: Role,
+        id: &str,
+        config_path: &Path,
+        plist_path: &Path,
+        endpoint: &EndpointConfig,
+        plist: &plist::Value,
+    ) -> Result<(), String> {
+        let old_config = backup_file(config_path)?;
+        let old_plist = backup_file(plist_path)?;
         self.bootout_if_loaded(role, id, plist_path)?;
+        let apply_result = write_json_secure(config_path, endpoint)
+            .and_then(|()| write_plist_secure(plist_path, plist));
+        if let Err(error) = apply_result {
+            let restore_error =
+                self.restore_registration(config_path, plist_path, &old_config, &old_plist);
+            return Err(with_recovery_error(error, restore_error));
+        }
+
         let domain = domain_target();
         let plist_argument = path_as_str(plist_path)?;
         if let Err(error) = self.run_launchctl(&["bootstrap", &domain, plist_argument]) {
-            let _ = fs::remove_file(plist_path);
-            return Err(error);
+            let restore_error =
+                self.restore_registration(config_path, plist_path, &old_config, &old_plist);
+            return Err(with_recovery_error(error, restore_error));
         }
         println!("Registered {}", service_name(role, id));
+        Ok(())
+    }
+
+    fn restore_registration(
+        &self,
+        config_path: &Path,
+        plist_path: &Path,
+        old_config: &Option<Vec<u8>>,
+        old_plist: &Option<Vec<u8>>,
+    ) -> Result<(), String> {
+        restore_file(config_path, old_config)?;
+        restore_file(plist_path, old_plist)?;
+        if old_plist.is_some() {
+            let domain = domain_target();
+            let plist_argument = path_as_str(plist_path)?;
+            self.run_launchctl(&["bootstrap", &domain, plist_argument])
+                .map(|_| ())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn ensure_unique_endpoint_id(&self, role: Role, id: &str) -> Result<(), String> {
+        let config_directory = match role {
+            Role::Provider => &self.paths.providers,
+            Role::Consumer => &self.paths.consumers,
+        };
+        if let Some(collision) = find_case_collision(config_directory, "", ".json", id)? {
+            return Err(format!(
+                "endpoint ID differs only by case from existing ID {collision}"
+            ));
+        }
+        if let Some(collision) =
+            find_case_collision(&self.paths.certs.join(role.plural()), "", "", id)?
+        {
+            return Err(format!(
+                "endpoint ID differs only by case from existing certificate directory {collision}"
+            ));
+        }
+        let prefix = format!(
+            "chip-in-v2.spnagent.{}.",
+            role.plural().trim_end_matches('s')
+        );
+        if let Some(collision) =
+            find_case_collision(&self.paths.launch_agents, &prefix, ".plist", id)?
+        {
+            return Err(format!(
+                "endpoint ID differs only by case from existing LaunchAgent {collision}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_exact_endpoint_id(&self, role: Role, id: &str) -> Result<(), String> {
+        let directory = match role {
+            Role::Provider => &self.paths.providers,
+            Role::Consumer => &self.paths.consumers,
+        };
+        if let Some(existing) = find_case_collision(directory, "", ".json", id)? {
+            return Err(format!("endpoint ID is case-sensitive; use {existing}"));
+        }
         Ok(())
     }
 
@@ -717,6 +825,66 @@ fn remove_file(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn backup_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            validate_owned_regular_file(&metadata)?;
+            fs::read(path)
+                .map(Some)
+                .map_err(|e| format!("cannot back up {}: {e}", path.display()))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("cannot inspect {}: {error}", path.display())),
+    }
+}
+
+fn restore_file(path: &Path, contents: &Option<Vec<u8>>) -> Result<(), String> {
+    if let Some(contents) = contents {
+        write_private_file(path, contents)
+    } else {
+        remove_file(path)
+    }
+}
+
+fn with_recovery_error(error: String, recovery: Result<(), String>) -> String {
+    match recovery {
+        Ok(()) => error,
+        Err(recovery) => {
+            format!("{error}; failed to restore previous registration: {recovery}")
+        }
+    }
+}
+
+fn find_case_collision(
+    directory: &Path,
+    prefix: &str,
+    suffix: &str,
+    id: &str,
+) -> Result<Option<String>, String> {
+    if !directory.exists() {
+        return Ok(None);
+    }
+    let entries =
+        fs::read_dir(directory).map_err(|e| format!("cannot read {}: {e}", directory.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot enumerate {}: {e}", directory.display()))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(name) = name
+            .strip_prefix(prefix)
+            .and_then(|name| name.strip_suffix(suffix))
+        else {
+            continue;
+        };
+        if name != id && name.eq_ignore_ascii_case(id) {
+            return Ok(Some(name.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
 fn remove_tree(path: &Path) -> Result<(), String> {
     if path.exists() {
         fs::remove_dir_all(path).map_err(|e| format!("cannot remove {}: {e}", path.display()))
@@ -760,7 +928,13 @@ struct LaunchOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{os::unix::fs::PermissionsExt, sync::Mutex};
+    use std::{
+        os::unix::fs::PermissionsExt,
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
     use tempfile::TempDir;
 
     fn test_paths() -> (TempDir, Paths) {
@@ -786,6 +960,7 @@ mod tests {
     #[derive(Default)]
     struct MockLaunchctl {
         calls: Mutex<Vec<Vec<String>>>,
+        bootstrap_failures: AtomicUsize,
     }
 
     impl Launchctl for MockLaunchctl {
@@ -794,6 +969,13 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(arguments.iter().map(|value| (*value).to_owned()).collect());
+            if arguments.first() == Some(&"bootstrap") && self.consume_bootstrap_failure() {
+                return Ok(LaunchOutput {
+                    success: false,
+                    stdout: Vec::new(),
+                    stderr: b"simulated bootstrap failure".to_vec(),
+                });
+            }
             Ok(LaunchOutput {
                 success: true,
                 stdout: b"running".to_vec(),
@@ -816,9 +998,22 @@ mod tests {
         controller.set_up("manager.example.invalid").unwrap();
         for path in [
             controller.paths.certs.join("hub-ca.crt"),
-            controller.paths.certs.join("client.crt"),
-            controller.paths.certs.join("client.key"),
+            controller
+                .paths
+                .endpoint_certificate(Role::Provider, "provider-one"),
+            controller
+                .paths
+                .endpoint_key(Role::Provider, "provider-one"),
+            controller
+                .paths
+                .endpoint_certificate(Role::Consumer, "first"),
+            controller.paths.endpoint_key(Role::Consumer, "first"),
+            controller
+                .paths
+                .endpoint_certificate(Role::Consumer, "second"),
+            controller.paths.endpoint_key(Role::Consumer, "second"),
         ] {
+            ensure_secure_dir(path.parent().unwrap()).unwrap();
             fs::write(&path, b"test certificate").unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         }
@@ -877,6 +1072,8 @@ mod tests {
             &paths.consumers,
             &paths.logs,
             &paths.certs,
+            &paths.certs.join("providers"),
+            &paths.certs.join("consumers"),
         ] {
             assert_eq!(
                 fs::metadata(directory).unwrap().permissions().mode() & 0o777,
@@ -899,8 +1096,6 @@ mod tests {
             hub_hostname: "hub.example".into(),
             hub_port: 5443,
             trust_certificate: paths.certs.join("custom-ca.crt"),
-            client_certificate: paths.certs.join("custom-client.crt"),
-            client_key: paths.certs.join("custom-client.key"),
         };
         write_json_secure(&paths.config, &original).unwrap();
         let controller = Controller::new(paths.clone(), false);
@@ -915,16 +1110,26 @@ mod tests {
     fn migrates_legacy_config() {
         let (_temp, paths) = test_paths();
         ensure_secure_dir(&paths.launch_agents.join("spnagent")).unwrap();
-        let legacy: GlobalConfig = GlobalConfig {
+        let legacy = GlobalConfig {
             version: 1,
             manager_hostname: "manager.example".into(),
             hub_hostname: "hub.example".into(),
             hub_port: 4433,
             trust_certificate: PathBuf::from("/certs/ca.crt"),
-            client_certificate: PathBuf::from("/certs/client.crt"),
-            client_key: PathBuf::from("/certs/client.key"),
         };
-        write_json_secure(&paths.legacy_config(), &legacy).unwrap();
+        write_private_file(
+            &paths.legacy_config(),
+            br#"{
+  "version": 1,
+  "manager_hostname": "manager.example",
+  "hub_hostname": "hub.example",
+  "hub_port": 4433,
+  "trust_certificate": "/certs/ca.crt",
+  "client_certificate": "/certs/client.crt",
+  "client_key": "/certs/client.key"
+}"#,
+        )
+        .unwrap();
         Controller::new(paths.clone(), false)
             .set_up("manager.example")
             .unwrap();
@@ -994,16 +1199,13 @@ mod tests {
     fn rejects_unsafe_home_paths_and_insecure_keys() {
         assert!(validate_home_path(Path::new("/tmp/home;touch")).is_err());
         assert!(validate_home_path(Path::new("relative/home")).is_err());
-        let (_temp, paths) = test_paths();
-        Controller::new(paths.clone(), false)
-            .set_up("manager.example.invalid")
-            .unwrap();
-        let key = paths.certs.join("client.key");
-        fs::write(&key, b"private material").unwrap();
+        let (temp, paths) = test_paths();
+        let (controller, _) = configured_controller(paths.clone(), temp.path());
+        let key = paths.endpoint_key(Role::Provider, "provider-one");
         fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(
-            Controller::new(paths, false)
-                .set_up("manager.example.invalid")
+            controller
+                .add(Role::Provider, "provider-one", 15900)
                 .unwrap_err()
                 .contains("0600")
         );
@@ -1029,9 +1231,151 @@ mod tests {
         assert!(!environment.contains_key("FORWARD_ADDRESS"));
     }
 
+    #[test]
+    fn endpoints_use_isolated_certificates_and_plists() {
+        let (temp, paths) = test_paths();
+        let (controller, _) = configured_controller(paths.clone(), temp.path());
+        controller.add(Role::Consumer, "first", 15900).unwrap();
+        controller.add(Role::Consumer, "second", 15901).unwrap();
+
+        let first: EndpointConfig =
+            read_json(&paths.endpoint_config(Role::Consumer, "first")).unwrap();
+        let second: EndpointConfig =
+            read_json(&paths.endpoint_config(Role::Consumer, "second")).unwrap();
+        assert_ne!(first.client_certificate, second.client_certificate);
+        assert_ne!(first.client_key, second.client_key);
+        assert_eq!(
+            first.client_certificate,
+            paths.endpoint_certificate(Role::Consumer, "first")
+        );
+        assert_ne!(
+            paths.plist(Role::Consumer, "first"),
+            paths.plist(Role::Consumer, "second")
+        );
+    }
+
+    #[test]
+    fn rejects_case_only_endpoint_collisions() {
+        let (temp, paths) = test_paths();
+        let (controller, _) = configured_controller(paths.clone(), temp.path());
+        controller
+            .add(Role::Provider, "provider-one", 15900)
+            .unwrap();
+
+        let error = controller
+            .add(Role::Provider, "Provider-One", 15901)
+            .unwrap_err();
+        assert!(error.contains("differs only by case"));
+    }
+
+    #[test]
+    fn uninstall_retains_endpoint_configuration_by_default() {
+        let (temp, paths) = test_paths();
+        let (controller, _) = configured_controller(paths.clone(), temp.path());
+        controller.add(Role::Consumer, "first", 15900).unwrap();
+        controller.add(Role::Consumer, "second", 15901).unwrap();
+
+        controller.uninstall(false).unwrap();
+
+        assert!(!paths.plist(Role::Consumer, "first").exists());
+        assert!(!paths.plist(Role::Consumer, "second").exists());
+        assert!(paths.endpoint_config(Role::Consumer, "first").exists());
+        assert!(paths.endpoint_config(Role::Consumer, "second").exists());
+        assert!(paths.endpoint_key(Role::Consumer, "first").exists());
+    }
+
+    #[test]
+    fn failed_bootstrap_restores_previous_registration() {
+        let (temp, paths) = test_paths();
+        let (controller, launchctl) = configured_controller(paths.clone(), temp.path());
+        controller
+            .add(Role::Provider, "provider-one", 15900)
+            .unwrap();
+        let old_config = fs::read(paths.endpoint_config(Role::Provider, "provider-one")).unwrap();
+        let old_plist = fs::read(paths.plist(Role::Provider, "provider-one")).unwrap();
+        launchctl.fail_next_bootstrap();
+
+        let error = controller
+            .add(Role::Provider, "provider-one", 15901)
+            .unwrap_err();
+
+        assert!(error.contains("simulated bootstrap failure"));
+        assert_eq!(
+            fs::read(paths.endpoint_config(Role::Provider, "provider-one")).unwrap(),
+            old_config
+        );
+        assert_eq!(
+            fs::read(paths.plist(Role::Provider, "provider-one")).unwrap(),
+            old_plist
+        );
+    }
+
+    #[test]
+    fn failed_bootstrap_cleans_up_new_registration() {
+        let (temp, paths) = test_paths();
+        let (controller, launchctl) = configured_controller(paths.clone(), temp.path());
+        launchctl.fail_next_bootstrap();
+
+        assert!(
+            controller
+                .add(Role::Provider, "provider-one", 15900)
+                .unwrap_err()
+                .contains("simulated bootstrap failure")
+        );
+        assert!(
+            !paths
+                .endpoint_config(Role::Provider, "provider-one")
+                .exists()
+        );
+        assert!(!paths.plist(Role::Provider, "provider-one").exists());
+    }
+
+    #[test]
+    fn restart_regenerates_plist_with_current_binary_path() {
+        let (temp, paths) = test_paths();
+        let (mut controller, _) = configured_controller(paths.clone(), temp.path());
+        controller
+            .add(Role::Provider, "provider-one", 15900)
+            .unwrap();
+        let upgraded = temp.path().join("upgraded-bin");
+        fs::create_dir(&upgraded).unwrap();
+        let provider = upgraded.join("spnagent-provider");
+        fs::write(&provider, b"upgraded provider").unwrap();
+        controller.binary_dir = Some(upgraded);
+
+        controller.restart(Role::Provider, "provider-one").unwrap();
+
+        let plist: plist::Value =
+            plist::from_file(paths.plist(Role::Provider, "provider-one")).unwrap();
+        let arguments = plist.as_dictionary().unwrap()["ProgramArguments"]
+            .as_array()
+            .unwrap();
+        assert_eq!(arguments[0].as_string(), provider.to_str());
+    }
+
     impl MockLaunchctl {
         fn locked_call_count(&self) -> usize {
             self.calls.lock().unwrap().len()
+        }
+
+        fn fail_next_bootstrap(&self) {
+            self.bootstrap_failures.store(1, Ordering::SeqCst);
+        }
+
+        fn consume_bootstrap_failure(&self) -> bool {
+            let mut failures = self.bootstrap_failures.load(Ordering::SeqCst);
+            while failures > 0 {
+                match self.bootstrap_failures.compare_exchange(
+                    failures,
+                    failures - 1,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => return true,
+                    Err(actual) => failures = actual,
+                }
+            }
+            false
         }
     }
 }
