@@ -2314,7 +2314,7 @@ License: Apache License 2.0
 
 The above license applies to the following components:
 
-  - spnagent 0.96.18
+  - spnagent 1.0.1-rc.0
     
 
 ===============================================================================
