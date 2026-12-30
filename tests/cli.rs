@@ -50,13 +50,23 @@ fn changes_home_and_dry_run_does_not_write_endpoint_files() {
     );
 
     let add = command(&home)
-        .args(["--dry-run", "provider", "add", "test-provider", "15900"])
+        .args([
+            "--dry-run",
+            "provider",
+            "add",
+            "test-provider",
+            "service.example.invalid:15900",
+        ])
         .output()
         .unwrap();
     assert!(
         add.status.success(),
         "{}",
         String::from_utf8_lossy(&add.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&add.stdout)
+            .contains("configured at service.example.invalid:15900")
     );
     assert!(
         !home

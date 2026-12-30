@@ -22,7 +22,7 @@ provided client credentials before registering a LaunchAgent:
 
 ```bash
 spnagentctl set-up spn-manager.master-on.${ZONE}
-spnagentctl provider add ${PROVIDER_ID} 15900
+spnagentctl provider add ${PROVIDER_ID} 192.0.2.10:15900
 spnagentctl consumer add ${CONSUMER_ID} 15901
 ```
 
@@ -85,7 +85,7 @@ LaunchAgent plists. Tokens are one-time values and are not consumed or saved by
 spnagentctl --version
 spnagentctl --help
 spnagentctl set-up <SPN_MANAGER_HOSTNAME>
-spnagentctl provider add <PROVIDER_ID> <PORT_NUMBER>
+spnagentctl provider add <PROVIDER_ID> <HOST:PORT>
 spnagentctl consumer add <CONSUMER_ID> <PORT_NUMBER>
 spnagentctl provider remove <PROVIDER_ID>
 spnagentctl consumer remove <CONSUMER_ID>
@@ -158,7 +158,8 @@ Provider and consumer JSON files include the `id`, `role`, `local_address`,
 `client_certificate`, and `client_key` fields. The client certificate and key
 are always derived from the role-specific ID directory. The `role` is
 `provider` or `consumer`, and the local address is always bound/forwarded
-through `127.0.0.1` at the port given to `add`.
+for consumers through `127.0.0.1` at the port given to `add`. Providers use
+the `HOST:PORT` address given to `add` as their remote service target.
 
 The generated plist contains only safe values and certificate **paths**. It
 does not contain private-key contents or one-time tokens. The environment
