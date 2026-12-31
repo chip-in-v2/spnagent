@@ -245,7 +245,7 @@ impl Controller {
                 "address host must be a hostname, IPv4 address, or bracketed IPv6 address".into(),
             );
         }
-        let host = validate_hostname(host)?;
+        validate_hostname(host.strip_suffix('.').unwrap_or(host))?;
         let port = port
             .parse::<u16>()
             .ok()
@@ -1060,7 +1060,13 @@ mod tests {
             Controller::validate_forward_address("service.example.invalid:15900").unwrap(),
             "service.example.invalid:15900"
         );
+        assert_eq!(
+            Controller::validate_forward_address("service.example.invalid.:15900").unwrap(),
+            "service.example.invalid.:15900"
+        );
         assert!(Controller::validate_forward_address("service..invalid:15900").is_err());
+        assert!(Controller::validate_forward_address("service.example.invalid..:15900").is_err());
+        assert!(Controller::validate_forward_address(".:15900").is_err());
         assert!(Controller::validate_forward_address("[::1]:15900").is_ok());
         assert!(validate_id("provider_1.2-test").is_ok());
         for invalid in ["../provider", "a b", "a$b", "a..b", ""] {
@@ -1201,7 +1207,7 @@ mod tests {
             .add_with_address(
                 Role::Provider,
                 "provider-one",
-                "service.example.invalid:15901",
+                "service.example.invalid.:15901",
             )
             .unwrap();
 
@@ -1216,8 +1222,15 @@ mod tests {
         assert_eq!(plists.len(), 1);
         let endpoint: EndpointConfig =
             read_json(&paths.endpoint_config(Role::Provider, "provider-one")).unwrap();
-        assert_eq!(endpoint.local_address, "service.example.invalid:15901");
+        assert_eq!(endpoint.local_address, "service.example.invalid.:15901");
         let plist: plist::Value = plist::from_file(&plists[0]).unwrap();
+        assert_eq!(
+            plist.as_dictionary().unwrap()["EnvironmentVariables"]
+                .as_dictionary()
+                .unwrap()["FORWARD_ADDRESS"]
+                .as_string(),
+            Some("service.example.invalid.:15901")
+        );
         assert_eq!(
             plist.as_dictionary().unwrap()["Label"].as_string(),
             Some("chip-in-v2.spnagent.provider.provider-one")

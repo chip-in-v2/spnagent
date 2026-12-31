@@ -55,7 +55,7 @@ fn changes_home_and_dry_run_does_not_write_endpoint_files() {
             "provider",
             "add",
             "test-provider",
-            "service.example.invalid:15900",
+            "service.example.invalid.:15900",
         ])
         .output()
         .unwrap();
@@ -66,7 +66,7 @@ fn changes_home_and_dry_run_does_not_write_endpoint_files() {
     );
     assert!(
         String::from_utf8_lossy(&add.stdout)
-            .contains("configured at service.example.invalid:15900")
+            .contains("configured at service.example.invalid.:15900")
     );
     assert!(
         !home
