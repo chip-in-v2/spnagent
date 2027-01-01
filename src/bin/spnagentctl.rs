@@ -42,20 +42,46 @@ enum Command {
 #[derive(Debug, Args)]
 struct ProviderCommand {
     #[command(subcommand)]
-    action: EndpointAction,
+    action: ProviderAction,
 }
 
 #[derive(Debug, Args)]
 struct ConsumerCommand {
     #[command(subcommand)]
-    action: EndpointAction,
+    action: ConsumerAction,
 }
 
 #[derive(Debug, Subcommand)]
-enum EndpointAction {
+enum ProviderAction {
     /// Add or update an endpoint LaunchAgent
     Add {
-        #[arg(value_name = "PROVIDER_ID_OR_CONSUMER_ID")]
+        #[arg(value_name = "PROVIDER_ID")]
+        id: String,
+        #[arg(value_name = "HOST:PORT", value_parser = Controller::validate_forward_address)]
+        address: String,
+    },
+    /// Stop and remove an endpoint LaunchAgent
+    Remove {
+        #[arg(value_name = "ID")]
+        id: String,
+    },
+    /// Restart an endpoint LaunchAgent
+    Restart {
+        #[arg(value_name = "ID")]
+        id: String,
+    },
+    /// Show launchd status for an endpoint
+    Status {
+        #[arg(value_name = "ID")]
+        id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConsumerAction {
+    /// Add or update an endpoint LaunchAgent
+    Add {
+        #[arg(value_name = "CONSUMER_ID")]
         id: String,
         #[arg(value_name = "PORT_NUMBER", value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
@@ -75,6 +101,13 @@ enum EndpointAction {
         #[arg(value_name = "ID")]
         id: String,
     },
+}
+
+enum EndpointAction {
+    Add { id: String, address: String },
+    Remove { id: String },
+    Restart { id: String },
+    Status { id: String },
 }
 
 fn main() {
@@ -99,10 +132,25 @@ fn run() -> Result<(), String> {
             println!("Configuration: {}", path.display());
         }
         Command::Provider(command) => {
-            execute_endpoint(&controller, Role::Provider, command.action)?
+            let action = match command.action {
+                ProviderAction::Add { id, address } => EndpointAction::Add { id, address },
+                ProviderAction::Remove { id } => EndpointAction::Remove { id },
+                ProviderAction::Restart { id } => EndpointAction::Restart { id },
+                ProviderAction::Status { id } => EndpointAction::Status { id },
+            };
+            execute_endpoint(&controller, Role::Provider, action)?
         }
         Command::Consumer(command) => {
-            execute_endpoint(&controller, Role::Consumer, command.action)?
+            let action = match command.action {
+                ConsumerAction::Add { id, port } => EndpointAction::Add {
+                    id,
+                    address: port.to_string(),
+                },
+                ConsumerAction::Remove { id } => EndpointAction::Remove { id },
+                ConsumerAction::Restart { id } => EndpointAction::Restart { id },
+                ConsumerAction::Status { id } => EndpointAction::Status { id },
+            };
+            execute_endpoint(&controller, Role::Consumer, action)?
         }
         Command::Uninstall { remove_data } => {
             controller.uninstall(remove_data)?;
@@ -129,10 +177,14 @@ fn execute_endpoint(
         Role::Consumer => "consumer",
     };
     match action {
-        EndpointAction::Add { id, port } => {
-            let plist = controller.add(role, &id, port)?;
+        EndpointAction::Add { id, address } => {
+            let local_address = match role {
+                Role::Provider => address,
+                Role::Consumer => format!("127.0.0.1:{address}"),
+            };
+            let plist = controller.add_with_address(role, &id, &local_address)?;
             println!(
-                "{} {id} configured at 127.0.0.1:{port}; LaunchAgent: {}",
+                "{} {id} configured at {local_address}; LaunchAgent: {}",
                 role_name,
                 plist.display()
             );
@@ -170,11 +222,31 @@ mod tests {
     #[test]
     fn rejects_invalid_ports_and_missing_arguments() {
         assert!(
-            Cli::try_parse_from(["spnagentctl", "provider", "add", "provider-1", "0"]).is_err()
+            Cli::try_parse_from([
+                "spnagentctl",
+                "provider",
+                "add",
+                "provider-1",
+                "host.example:0"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "spnagentctl",
+                "provider",
+                "add",
+                "provider-1",
+                "host.example:15900"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["spnagentctl", "provider", "add", "provider-1", "15900"]).is_err()
         );
         assert!(Cli::try_parse_from(["spnagentctl", "consumer", "add", "consumer-1"]).is_err());
         assert!(
-            Cli::try_parse_from(["spnagentctl", "provider", "add", "provider-1", "65535",]).is_ok()
+            Cli::try_parse_from(["spnagentctl", "consumer", "add", "consumer-1", "65535",]).is_ok()
         );
     }
 }

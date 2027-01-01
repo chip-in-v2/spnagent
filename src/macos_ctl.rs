@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
+    net::SocketAddr,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
@@ -183,11 +184,16 @@ impl Controller {
     }
 
     pub fn add(&self, role: Role, id: &str, port: u16) -> Result<PathBuf, String> {
-        validate_paths(&self.paths)?;
-        validate_id(id)?;
         if port == 0 {
             return Err("port must be between 1 and 65535".into());
         }
+        self.add_with_address(role, id, &format!("127.0.0.1:{port}"))
+    }
+
+    pub fn add_with_address(&self, role: Role, id: &str, address: &str) -> Result<PathBuf, String> {
+        validate_paths(&self.paths)?;
+        validate_id(id)?;
+        let local_address = Self::validate_forward_address(address)?;
         self.ensure_unique_endpoint_id(role, id)?;
         if !self.dry_run {
             self.ensure_directories()?;
@@ -200,7 +206,7 @@ impl Controller {
             role,
             hub_hostname: global.hub_hostname,
             hub_port: global.hub_port,
-            local_address: format!("127.0.0.1:{port}"),
+            local_address,
             trust_certificate: global.trust_certificate,
             client_certificate: self.paths.endpoint_certificate(role, id),
             client_key: self.paths.endpoint_key(role, id),
@@ -221,6 +227,31 @@ impl Controller {
         }
         self.register_endpoint(role, id, &config_path, &plist_path, &endpoint, &plist)?;
         Ok(plist_path)
+    }
+
+    pub fn validate_forward_address(address: &str) -> Result<String, String> {
+        if let Ok(socket_address) = address.parse::<SocketAddr>() {
+            if socket_address.port() == 0 {
+                return Err("address port must be between 1 and 65535".into());
+            }
+            return Ok(address.to_owned());
+        }
+
+        let (host, port) = address
+            .rsplit_once(':')
+            .ok_or_else(|| "address must be in HOST:PORT format".to_owned())?;
+        if host.contains(':') {
+            return Err(
+                "address host must be a hostname, IPv4 address, or bracketed IPv6 address".into(),
+            );
+        }
+        validate_hostname(host.strip_suffix('.').unwrap_or(host))?;
+        let port = port
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port > 0)
+            .ok_or_else(|| "address port must be between 1 and 65535".to_owned())?;
+        Ok(format!("{host}:{port}"))
     }
 
     pub fn remove(&self, role: Role, id: &str) -> Result<(), String> {
@@ -1025,6 +1056,18 @@ mod tests {
         assert!(validate_hostname("spn-manager.example.invalid").is_ok());
         assert!(validate_hostname("https://hub.example").is_err());
         assert!(validate_hostname("hub.example:4433").is_err());
+        assert_eq!(
+            Controller::validate_forward_address("service.example.invalid:15900").unwrap(),
+            "service.example.invalid:15900"
+        );
+        assert_eq!(
+            Controller::validate_forward_address("service.example.invalid.:15900").unwrap(),
+            "service.example.invalid.:15900"
+        );
+        assert!(Controller::validate_forward_address("service..invalid:15900").is_err());
+        assert!(Controller::validate_forward_address("service.example.invalid..:15900").is_err());
+        assert!(Controller::validate_forward_address(".:15900").is_err());
+        assert!(Controller::validate_forward_address("[::1]:15900").is_ok());
         assert!(validate_id("provider_1.2-test").is_ok());
         for invalid in ["../provider", "a b", "a$b", "a..b", ""] {
             assert!(validate_id(invalid).is_err(), "{invalid}");
@@ -1154,10 +1197,18 @@ mod tests {
         let (temp, paths) = test_paths();
         let (controller, launchctl) = configured_controller(paths.clone(), temp.path());
         controller
-            .add(Role::Provider, "provider-one", 15900)
+            .add_with_address(
+                Role::Provider,
+                "provider-one",
+                "service.example.invalid:15900",
+            )
             .unwrap();
         controller
-            .add(Role::Provider, "provider-one", 15901)
+            .add_with_address(
+                Role::Provider,
+                "provider-one",
+                "service.example.invalid.:15901",
+            )
             .unwrap();
 
         let plists: Vec<_> = fs::read_dir(&paths.launch_agents)
@@ -1171,8 +1222,15 @@ mod tests {
         assert_eq!(plists.len(), 1);
         let endpoint: EndpointConfig =
             read_json(&paths.endpoint_config(Role::Provider, "provider-one")).unwrap();
-        assert_eq!(endpoint.local_address, "127.0.0.1:15901");
+        assert_eq!(endpoint.local_address, "service.example.invalid.:15901");
         let plist: plist::Value = plist::from_file(&plists[0]).unwrap();
+        assert_eq!(
+            plist.as_dictionary().unwrap()["EnvironmentVariables"]
+                .as_dictionary()
+                .unwrap()["FORWARD_ADDRESS"]
+                .as_string(),
+            Some("service.example.invalid.:15901")
+        );
         assert_eq!(
             plist.as_dictionary().unwrap()["Label"].as_string(),
             Some("chip-in-v2.spnagent.provider.provider-one")
